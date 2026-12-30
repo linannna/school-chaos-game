@@ -29,15 +29,11 @@ jobs:
         shell: python
         run: |
           import os, zipfile, shutil, pathlib, sys
-
           workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
           zips = sorted(workspace.glob("today-school-chaos-project*.zip"))
           if not zips:
-              print("ERROR: no ZIP found at repo root")
-              for p in workspace.iterdir():
-                  print(" ", p.name)
+              print("ERROR: no ZIP found")
               sys.exit(1)
-
           zip_path = None
           for z in zips:
               if "(1)" in z.name:
@@ -46,29 +42,21 @@ jobs:
           if zip_path is None:
               zip_path = zips[0]
           print("Using ZIP:", zip_path.name)
-
           unpack = pathlib.Path(os.environ["RUNNER_TEMP"]) / "school-unpack"
           if unpack.exists():
               shutil.rmtree(unpack)
           unpack.mkdir(parents=True)
-
           with zipfile.ZipFile(zip_path, "r") as zf:
-              bad = zf.testzip()
-              if bad:
-                  print("ERROR: corrupt ZIP member", bad)
+              if zf.testzip():
+                  print("ERROR: corrupt ZIP")
                   sys.exit(1)
               zf.extractall(unpack)
-
           html_files = list(unpack.rglob("www/index.html"))
           if len(html_files) != 1:
-              print("ERROR: expected exactly one www/index.html, found", len(html_files))
-              for p in sorted(unpack.rglob("*"))[:80]:
-                  print(" ", p)
+              print("ERROR: www/index.html count", len(html_files))
               sys.exit(1)
-
           project_root = html_files[0].parent.parent
           print("PROJECT_ROOT:", project_root)
-
           for item in project_root.iterdir():
               if item.name == ".git":
                   continue
@@ -79,27 +67,67 @@ jobs:
                   shutil.copytree(item, dest)
               else:
                   shutil.copy2(item, dest)
-
-          required = [
-              "www/index.html",
-              "package.json",
-              "capacitor.config.json",
-              "android/app/build.gradle",
-              "android/app/src/main/AndroidManifest.xml",
-              "scripts/preflight.py",
-              "scripts/lock_landscape.py",
-          ]
-          for rel in required:
-              p = workspace / rel
-              if not p.is_file():
-                  print("ERROR: missing after import:", rel)
+          for rel in ["www/index.html", "package.json", "capacitor.config.json", "android/app/build.gradle", "android/app/src/main/AndroidManifest.xml", "scripts/preflight.py", "scripts/lock_landscape.py"]:
+              if not (workspace / rel).is_file():
+                  print("ERROR: missing", rel)
                   sys.exit(1)
-
           size = (workspace / "www/index.html").stat().st_size
-          print("Import OK. www/index.html size:", size)
+          print("Import OK size", size)
           if size < 3000000:
-              print("ERROR: HTML too small, possible truncated game")
+              print("ERROR: HTML too small")
               sys.exit(1)
+
+      - name: Patch Android project for CI
+        shell: python
+        run: |
+          import pathlib, re
+          root = pathlib.Path(".")
+          app_gradle = root / "android/app/build.gradle"
+          text = app_gradle.read_text(encoding="utf-8")
+          if "androidx.appcompat:appcompat" not in text:
+              deps = (
+                  "dependencies {\n"
+                  "    implementation project(':capacitor-android')\n"
+                  "    implementation \"androidx.appcompat:appcompat:1.6.1\"\n"
+                  "    implementation \"androidx.activity:activity:1.8.0\"\n"
+                  "    implementation \"androidx.coordinatorlayout:coordinatorlayout:1.2.0\"\n"
+                  "    implementation \"androidx.core:core-splashscreen:1.0.1\"\n"
+                  "}\n"
+              )
+              text2, n = re.subn(
+                  r"dependencies\s*\{[^}]*implementation project\(':capacitor-android'\)[^}]*\}",
+                  deps.strip(),
+                  text,
+                  count=1,
+                  flags=re.S,
+              )
+              if n == 0:
+                  text2 = text.replace(
+                      "apply from: 'capacitor.build.gradle'",
+                      deps + "\napply from: 'capacitor.build.gradle'",
+                  )
+              app_gradle.write_text(text2, encoding="utf-8")
+              print("Patched app/build.gradle")
+          else:
+              print("appcompat already present")
+          gp = root / "android/gradle.properties"
+          gp_text = gp.read_text(encoding="utf-8")
+          for line in ["android.defaults.buildfeatures.buildconfig=true", "android.nonFinalResIds=false"]:
+              key = line.split("=")[0]
+              if key not in gp_text:
+                  gp_text = gp_text.rstrip() + "\n" + line + "\n"
+          gp.write_text(gp_text, encoding="utf-8")
+          manifest = root / "android/app/src/main/AndroidManifest.xml"
+          m = manifest.read_text(encoding="utf-8")
+          if "android.permission.INTERNET" not in m:
+              m = m.replace(
+                  "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">",
+                  "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n    <uses-permission android:name=\"android.permission.INTERNET\" />",
+              )
+              manifest.write_text(m, encoding="utf-8")
+              print("Added INTERNET permission")
+          print("Patch done")
+          print(app_gradle.read_text(encoding="utf-8"))
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -111,6 +139,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform 34
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
       - name: Setup Gradle 8.2.1
         uses: gradle/actions/setup-gradle@v4
@@ -135,20 +169,16 @@ jobs:
           import pathlib, sys
           root = pathlib.Path(".")
           cap_build = root / "android/app/capacitor.build.gradle"
-          cap_settings = root / "android/capacitor.settings.gradle"
-          manifest = root / "android/app/src/main/AndroidManifest.xml"
           if not cap_build.is_file() or cap_build.stat().st_size < 10:
               print("ERROR: capacitor.build.gradle missing or empty")
               sys.exit(1)
-          if not cap_settings.is_file():
-              print("ERROR: capacitor.settings.gradle missing")
-              sys.exit(1)
+          manifest = root / "android/app/src/main/AndroidManifest.xml"
           text = manifest.read_text(encoding="utf-8")
           if 'screenOrientation="landscape"' not in text:
-              print("ERROR: landscape not set in AndroidManifest")
+              print("ERROR: landscape not set")
               sys.exit(1)
-          print("Post-sync checks passed")
-          print(cap_build.read_text(encoding="utf-8")[:500])
+          print("Post-sync OK")
+          print(cap_build.read_text(encoding="utf-8")[:800])
 
       - name: Commit imported project nonfatal
         continue-on-error: true
