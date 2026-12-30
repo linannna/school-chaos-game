@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: school-game-import-${{ github.ref }}
+  group: school-game-build
   cancel-in-progress: false
 
 jobs:
@@ -25,89 +25,98 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Locate and extract ZIP
-        shell: bash
+      - name: Locate extract and import ZIP
+        shell: python3
         run: |
-          set -euo pipefail
-          shopt -s nullglob
+          import os, glob, zipfile, shutil, pathlib, sys
 
-          ZIP_FILES=(today-school-chaos-project*.zip)
-          if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
-            echo "ERROR: no today-school-chaos-project*.zip at repo root"
-            ls -la
-            exit 1
-          fi
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          zips = sorted(workspace.glob("today-school-chaos-project*.zip"))
+          if not zips:
+              print("ERROR: no ZIP found at repo root")
+              for p in workspace.iterdir():
+                  print(" ", p.name)
+              sys.exit(1)
 
-          ZIP_FILE=""
-          for f in "${ZIP_FILES[@]}"; do
-            case "$f" in
-              *"(1).zip") ZIP_FILE="$f"; break ;;
-            esac
-          done
-          if [ -z "$ZIP_FILE" ]; then
-            ZIP_FILE="${ZIP_FILES[0]}"
-          fi
+          zip_path = None
+          for z in zips:
+              if "(1)" in z.name:
+                  zip_path = z
+                  break
+          if zip_path is None:
+              zip_path = zips[0]
+          print("Using ZIP:", zip_path.name)
 
-          echo "Using ZIP: $ZIP_FILE"
-          unzip -t "$ZIP_FILE"
+          unpack = pathlib.Path(os.environ["RUNNER_TEMP"]) / "school-unpack"
+          if unpack.exists():
+              shutil.rmtree(unpack)
+          unpack.mkdir(parents=True)
 
-          UNPACK_DIR="${RUNNER_TEMP}/school-unpack"
-          rm -rf "$UNPACK_DIR"
-          mkdir -p "$UNPACK_DIR"
-          unzip -q "$ZIP_FILE" -d "$UNPACK_DIR"
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              bad = zf.testzip()
+              if bad:
+                  print("ERROR: corrupt ZIP member", bad)
+                  sys.exit(1)
+              zf.extractall(unpack)
 
-          HTML_PATH=$(find "$UNPACK_DIR" -type f -path '*/www/index.html' | head -n 1)
-          if [ -z "$HTML_PATH" ]; then
-            echo "ERROR: www/index.html not found in ZIP"
-            find "$UNPACK_DIR" -maxdepth 6 -type d | head -n 50
-            exit 1
-          fi
+          html_files = list(unpack.rglob("www/index.html"))
+          if len(html_files) != 1:
+              print("ERROR: expected exactly one www/index.html, found", len(html_files))
+              for p in sorted(unpack.rglob("*"))[:80]:
+                  print(" ", p)
+              sys.exit(1)
 
-          PROJECT_ROOT=\( (dirname " \)(dirname "$HTML_PATH")")
-          echo "PROJECT_ROOT=$PROJECT_ROOT"
-          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          project_root = html_files[0].parent.parent
+          print("PROJECT_ROOT:", project_root)
 
-          echo "=== ZIP structure (depth 3) ==="
-          find "$PROJECT_ROOT" -maxdepth 3 | head -n 80
+          # Copy everything except .git into workspace root
+          for item in project_root.iterdir():
+              if item.name == ".git":
+                  continue
+              dest = workspace / item.name
+              if item.is_dir():
+                  if dest.exists():
+                      shutil.rmtree(dest)
+                  shutil.copytree(item, dest)
+              else:
+                  shutil.copy2(item, dest)
 
-      - name: Import project files (never touch .git)
-        shell: bash
-        run: |
-          set -euo pipefail
+          required = [
+              "www/index.html",
+              "package.json",
+              "capacitor.config.json",
+              "android/app/build.gradle",
+              "android/app/src/main/AndroidManifest.xml",
+              "scripts/preflight.py",
+              "scripts/lock_landscape.py",
+          ]
+          for rel in required:
+              p = workspace / rel
+              if not p.is_file():
+                  print("ERROR: missing after import:", rel)
+                  sys.exit(1)
 
-          if command -v rsync >/dev/null 2>&1; then
-            rsync -a --exclude='.git' "\( {PROJECT_ROOT}/" " \){GITHUB_WORKSPACE}/"
-          else
-            find "\( {PROJECT_ROOT}" -mindepth 1 -maxdepth 1 ! -name '.git' -exec cp -a {} " \){GITHUB_WORKSPACE}/" \;
-          fi
-
-          test -f www/index.html
-          test -f package.json
-          test -f capacitor.config.json
-          test -f android/app/build.gradle
-          test -f android/app/src/main/AndroidManifest.xml
-          test -f scripts/preflight.py
-
-          echo "Import OK. Key files:"
-          ls -la package.json capacitor.config.json www/index.html
-          ls -la android/build.gradle android/app/build.gradle
-          wc -c www/index.html
+          size = (workspace / "www/index.html").stat().st_size
+          print("Import OK. www/index.html size:", size)
+          if size < 3000000:
+              print("ERROR: HTML too small, possible truncated game")
+              sys.exit(1)
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: "20"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - name: Setup Gradle 8.2.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.2.1'
+          gradle-version: "8.2.1"
 
       - name: Install npm dependencies
         run: npm install --no-audit --no-fund
@@ -122,50 +131,55 @@ jobs:
         run: python3 scripts/lock_landscape.py android/app/src/main/AndroidManifest.xml
 
       - name: Verify after sync
-        shell: bash
+        shell: python3
         run: |
-          set -euo pipefail
-          test -s android/app/capacitor.build.gradle
-          test -f android/capacitor.settings.gradle
-          grep -q 'screenOrientation="landscape"' android/app/src/main/AndroidManifest.xml
-          echo "Post-sync checks passed"
-          head -n 40 android/app/capacitor.build.gradle || true
-          grep -n 'screenOrientation' android/app/src/main/AndroidManifest.xml
+          import pathlib, sys
+          root = pathlib.Path(".")
+          cap_build = root / "android/app/capacitor.build.gradle"
+          cap_settings = root / "android/capacitor.settings.gradle"
+          manifest = root / "android/app/src/main/AndroidManifest.xml"
+          if not cap_build.is_file() or cap_build.stat().st_size < 10:
+              print("ERROR: capacitor.build.gradle missing or empty")
+              sys.exit(1)
+          if not cap_settings.is_file():
+              print("ERROR: capacitor.settings.gradle missing")
+              sys.exit(1)
+          text = manifest.read_text(encoding="utf-8")
+          if 'screenOrientation="landscape"' not in text:
+              print("ERROR: landscape not set in AndroidManifest")
+              sys.exit(1)
+          print("Post-sync checks passed")
+          print(cap_build.read_text(encoding="utf-8")[:500])
 
-      - name: Commit imported project (non-fatal)
-        shell: bash
+      - name: Commit imported project nonfatal
         continue-on-error: true
         run: |
-          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "chore: import complete school game project from ZIP"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "Push failed (non-fatal), continue to build"
-          fi
+          git diff --cached --quiet && echo "No changes" && exit 0
+          git commit -m "chore: import complete school game project from ZIP"
+          git push origin HEAD:main || echo "Push failed nonfatal"
 
       - name: Build debug APK
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Verify APK exists
-        shell: bash
+        shell: python3
         run: |
-          set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: APK not found"
-            find android -name '*.apk' -print || true
-            find android/app/build -type f 2>/dev/null | head -n 50 || true
-            exit 1
-          fi
-          SIZE=$(stat -c%s "$APK")
-          echo "APK OK: $APK"
-          echo "Size: $SIZE bytes"
-          ls -lh "$APK"
+          import pathlib, sys
+          apk = pathlib.Path("android/app/build/outputs/apk/debug/app-debug.apk")
+          if not apk.is_file():
+              print("ERROR: APK not found")
+              for p in pathlib.Path("android").rglob("*.apk"):
+                  print(" found:", p)
+              sys.exit(1)
+          size = apk.stat().st_size
+          print("APK OK:", apk, "size:", size)
+          if size < 100000:
+              print("ERROR: APK unusually small")
+              sys.exit(1)
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
