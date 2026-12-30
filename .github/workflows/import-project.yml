@@ -1,12 +1,11 @@
 name: Import and Build School Game
 
 on:
-  workflow_dispatch:          # 手机上点 "Run workflow" 最可靠
+  workflow_dispatch:
   push:
     paths:
       - 'today-school-chaos-project(1).zip'
       - 'today-school-chaos-project.zip'
-      - 'today-school-chaos-project*.zip'
 
 permissions:
   contents: write
@@ -26,9 +25,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ---------- 1. 找到并解压 ZIP ----------
       - name: Locate and extract ZIP
-        id: extract
         shell: bash
         run: |
           set -euo pipefail
@@ -36,161 +33,141 @@ jobs:
 
           ZIP_FILES=(today-school-chaos-project*.zip)
           if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
-            echo "❌ 仓库根目录没有找到 today-school-chaos-project*.zip"
+            echo "ERROR: no today-school-chaos-project*.zip at repo root"
             ls -la
             exit 1
           fi
 
-          # 优先使用带 (1) 的那个，没有就用第一个
           ZIP_FILE=""
           for f in "${ZIP_FILES[@]}"; do
-            if [[ "$f" == *" (1).zip" ]] || [[ "$f" == *"(1).zip" ]]; then
-              ZIP_FILE="$f"
-              break
-            fi
+            case "$f" in
+              *"(1).zip") ZIP_FILE="$f"; break ;;
+            esac
           done
           if [ -z "$ZIP_FILE" ]; then
             ZIP_FILE="${ZIP_FILES[0]}"
           fi
 
           echo "Using ZIP: $ZIP_FILE"
-          unzip -t "$ZIP_FILE" || { echo "ZIP 损坏"; exit 1; }
+          unzip -t "$ZIP_FILE"
 
-          UNPACK_DIR="$RUNNER_TEMP/school-unpack"
+          UNPACK_DIR="${RUNNER_TEMP}/school-unpack"
           rm -rf "$UNPACK_DIR"
           mkdir -p "$UNPACK_DIR"
           unzip -q "$ZIP_FILE" -d "$UNPACK_DIR"
 
-          # 自动找到真正的项目根（包含 www/index.html 的那一层）
-          HTML_PATH=$(find "$UNPACK_DIR" -type f -path '*/www/index.html' | head -1)
+          HTML_PATH=$(find "$UNPACK_DIR" -type f -path '*/www/index.html' | head -n 1)
           if [ -z "$HTML_PATH" ]; then
-            echo "❌ ZIP 里找不到 www/index.html"
-            find "$UNPACK_DIR" -maxdepth 5 -type d | head -50
+            echo "ERROR: www/index.html not found in ZIP"
+            find "$UNPACK_DIR" -maxdepth 6 -type d | head -n 50
             exit 1
           fi
 
           PROJECT_ROOT=\( (dirname " \)(dirname "$HTML_PATH")")
-          echo "Detected PROJECT_ROOT = $PROJECT_ROOT"
+          echo "PROJECT_ROOT=$PROJECT_ROOT"
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
-          # 打印结构方便调试
-          echo "=== ZIP 内部结构（前 80 项）==="
-          find "$PROJECT_ROOT" -maxdepth 3 | head -80
+          echo "=== ZIP structure (depth 3) ==="
+          find "$PROJECT_ROOT" -maxdepth 3 | head -n 80
 
-      # ---------- 2. 导入项目（绝不碰 .git）----------
-      - name: Import project files (preserve .git)
+      - name: Import project files (never touch .git)
         shell: bash
         run: |
           set -euo pipefail
 
-          # 只复制项目内容，跳过任何 .git
-          rsync -a --exclude='.git' "$PROJECT_ROOT"/ "$GITHUB_WORKSPACE"/
+          if command -v rsync >/dev/null 2>&1; then
+            rsync -a --exclude='.git' "\( {PROJECT_ROOT}/" " \){GITHUB_WORKSPACE}/"
+          else
+            find "\( {PROJECT_ROOT}" -mindepth 1 -maxdepth 1 ! -name '.git' -exec cp -a {} " \){GITHUB_WORKSPACE}/" \;
+          fi
 
-          # 基础存在性检查
-          test -f www/index.html || { echo "缺少 www/index.html"; exit 1; }
-          test -f package.json   || { echo "缺少 package.json"; exit 1; }
+          test -f www/index.html
+          test -f package.json
+          test -f capacitor.config.json
+          test -f android/app/build.gradle
+          test -f android/app/src/main/AndroidManifest.xml
+          test -f scripts/preflight.py
 
-          echo "导入后关键文件："
-          ls -la package.json capacitor.config.* 2>/dev/null || true
-          ls -la www/index.html
-          ls -la android/ 2>/dev/null || echo "（提示：ZIP 里可能没有 android 目录，后面会尝试生成）"
+          echo "Import OK. Key files:"
+          ls -la package.json capacitor.config.json www/index.html
+          ls -la android/build.gradle android/app/build.gradle
+          wc -c www/index.html
 
-      # ---------- 3. 环境 ----------
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      # ---------- 4. 安装依赖 ----------
+      - name: Setup Gradle 8.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.2.1'
+
       - name: Install npm dependencies
-        run: |
-          npm install --no-audit --no-fund
-          # 确保 Capacitor CLI 可用
-          npx cap --version || npm install @capacitor/cli @capacitor/core @capacitor/android --save
+        run: npm install --no-audit --no-fund
 
-      # ---------- 5. 如果没有 android 目录就自动添加 ----------
-      - name: Ensure Android platform exists
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ ! -d android ]; then
-            echo "ZIP 里没有 android 目录，正在执行 cap add android ..."
-            npx cap add android
-          else
-            echo "已存在 android 目录，跳过 cap add"
-          fi
+      - name: Run project preflight
+        run: npm run check
 
-      # ---------- 6. 同步 + 横屏强制 ----------
-      - name: Capacitor sync
+      - name: Capacitor sync android
         run: npx cap sync android
 
-      - name: Force landscape orientation
+      - name: Enforce landscape orientation
+        run: python3 scripts/lock_landscape.py android/app/src/main/AndroidManifest.xml
+
+      - name: Verify after sync
         shell: bash
         run: |
           set -euo pipefail
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ ! -f "$MANIFEST" ]; then
-            echo "找不到 AndroidManifest.xml"
-            exit 1
-          fi
+          test -s android/app/capacitor.build.gradle
+          test -f android/capacitor.settings.gradle
+          grep -q 'screenOrientation="landscape"' android/app/src/main/AndroidManifest.xml
+          echo "Post-sync checks passed"
+          head -n 40 android/app/capacitor.build.gradle || true
+          grep -n 'screenOrientation' android/app/src/main/AndroidManifest.xml
 
-          # 用 sed 强制横屏（兼容没有 lock_landscape.py 的情况）
-          if grep -q 'android:screenOrientation' "$MANIFEST"; then
-            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="landscape"/g' "$MANIFEST"
-          else
-            # 如果没有这个属性，就在 activity 标签里加上
-            sed -i 's/<activity /<activity android:screenOrientation="landscape" /' "$MANIFEST"
-          fi
-
-          grep -n 'screenOrientation' "$MANIFEST" || echo "警告：未能确认横屏属性"
-          echo "横屏设置完成"
-
-      # ---------- 7. 提交导入后的完整项目（可选）----------
-      - name: Commit imported project
+      - name: Commit imported project (non-fatal)
         shell: bash
+        continue-on-error: true
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add -A
           if git diff --cached --quiet; then
-            echo "没有需要提交的变更"
+            echo "No changes to commit"
           else
             git commit -m "chore: import complete school game project from ZIP"
-            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "push 失败（可能已是最新），继续构建"
+            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "Push failed (non-fatal), continue to build"
           fi
 
-      # ---------- 8. 构建 APK ----------
       - name: Build debug APK
         working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-      # ---------- 9. 验证并上传 ----------
-      - name: Verify APK
+      - name: Verify APK exists
         shell: bash
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK" ]; then
-            echo "❌ APK 未生成"
-            find android -name "*.apk" || true
+            echo "ERROR: APK not found"
+            find android -name '*.apk' -print || true
+            find android/app/build -type f 2>/dev/null | head -n 50 || true
             exit 1
           fi
           SIZE=$(stat -c%s "$APK")
-          echo "✅ APK 存在，大小: \( SIZE 字节 ( \)(numfmt --to=iec $SIZE))"
+          echo "APK OK: $APK"
+          echo "Size: $SIZE bytes"
           ls -lh "$APK"
 
-      - name: Upload APK Artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: today-school-chaos-debug-apk
