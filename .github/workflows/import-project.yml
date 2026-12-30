@@ -2,15 +2,12 @@ name: Import School Game Project
 
 on:
   workflow_dispatch:
-  push:
 
 permissions:
   contents: write
-  actions: write
 
 jobs:
   import:
-    if: ${{ hashFiles('today-school-chaos-project(1).zip') != '' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -19,9 +16,23 @@ jobs:
 
       - name: Extract project
         run: |
+          ZIP_FILE="today-school-chaos-project(1).zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "找不到项目压缩包"
+            exit 1
+          fi
+
           mkdir -p /tmp/game
-          unzip -q "today-school-chaos-project(1).zip" -d /tmp/game
-          test -f /tmp/game/today-school-game/www/index.html
+          unzip -q "$ZIP_FILE" -d /tmp/game
+
+          if [ ! -f /tmp/game/today-school-game/www/index.html ]; then
+            echo "项目目录结构与预期不符"
+            echo "实际解压内容："
+            find /tmp/game -maxdepth 3 -type f | head -80
+            exit 1
+          fi
+
           cp -a /tmp/game/today-school-game/. .
 
       - name: Commit imported files
@@ -30,15 +41,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Import complete school game project"
+          git commit -m "Import complete school game project" || echo "No changes"
           git push
-
-      - name: Start APK build
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          curl --fail-with-body -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/build-apk.yml/dispatches \
-            -d "{\"ref\":\"$GITHUB_REF_NAME\"}"
