@@ -127,7 +127,6 @@ jobs:
               manifest.write_text(m, encoding="utf-8")
               print("Added INTERNET permission")
           print("Patch done")
-          print(app_gradle.read_text(encoding="utf-8"))
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -140,11 +139,61 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform 34
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+      - name: Install Android SDK packages
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys
+          candidates = [
+              pathlib.Path("/usr/local/lib/android/sdk"),
+              pathlib.Path("/usr/lib/android-sdk"),
+              pathlib.Path.home() / "android-sdk",
+          ]
+          sdk = None
+          sm = None
+          for root in candidates:
+              for rel in [
+                  "cmdline-tools/latest/bin/sdkmanager",
+                  "cmdline-tools/20.0/bin/sdkmanager",
+                  "cmdline-tools/16.0/bin/sdkmanager",
+                  "tools/bin/sdkmanager",
+              ]:
+                  cand = root / rel
+                  if cand.is_file():
+                      sdk = root
+                      sm = cand
+                      break
+              if sm:
+                  break
+          if sm is None:
+              print("ERROR: sdkmanager not found on runner")
+              for root in candidates:
+                  print("checked", root, "exists", root.is_dir())
+              sys.exit(1)
+          print("Using sdkmanager", sm)
+          print("SDK root", sdk)
+          env = os.environ.copy()
+          env["ANDROID_HOME"] = str(sdk)
+          env["ANDROID_SDK_ROOT"] = str(sdk)
+          lic = subprocess.run(
+              [str(sm), "--sdk_root=" + str(sdk), "--licenses"],
+              input=b"y\n" * 80,
+              env=env,
+          )
+          print("license exit", lic.returncode)
+          pkgs = ["platform-tools", "platforms;android-34", "build-tools;34.0.0"]
+          inst = subprocess.run([str(sm), "--sdk_root=" + str(sdk)] + pkgs, env=env)
+          print("install exit", inst.returncode)
+          if inst.returncode != 0:
+              sys.exit(inst.returncode)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write("ANDROID_HOME=" + str(sdk) + "\n")
+              f.write("ANDROID_SDK_ROOT=" + str(sdk) + "\n")
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as f:
+              f.write(str(sm.parent) + "\n")
+              f.write(str(sdk / "platform-tools") + "\n")
+          local = pathlib.Path("android/local.properties")
+          local.write_text("sdk.dir=" + str(sdk) + "\n", encoding="utf-8")
+          print("Wrote", local)
 
       - name: Setup Gradle 8.2.1
         uses: gradle/actions/setup-gradle@v4
@@ -172,10 +221,12 @@ jobs:
           if not cap_build.is_file() or cap_build.stat().st_size < 10:
               print("ERROR: capacitor.build.gradle missing or empty")
               sys.exit(1)
-          manifest = root / "android/app/src/main/AndroidManifest.xml"
-          text = manifest.read_text(encoding="utf-8")
-          if 'screenOrientation="landscape"' not in text:
+          manifest = (root / "android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+          if 'screenOrientation="landscape"' not in manifest:
               print("ERROR: landscape not set")
+              sys.exit(1)
+          if not (root / "android/local.properties").is_file():
+              print("ERROR: local.properties missing")
               sys.exit(1)
           print("Post-sync OK")
           print(cap_build.read_text(encoding="utf-8")[:800])
