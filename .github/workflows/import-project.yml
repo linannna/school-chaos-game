@@ -1,46 +1,44 @@
-name: Import complete Android project
+name: Import School Game Project
 
 on:
   workflow_dispatch:
+  push:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   import:
+    if: ${{ hashFiles('today-school-chaos-project(1).zip') != '' }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP
+      - name: Extract project
         run: |
-          ZIP_FILE="today-school-chaos-project(1).zip"
+          mkdir -p /tmp/game
+          unzip -q "today-school-chaos-project(1).zip" -d /tmp/game
+          test -f /tmp/game/today-school-game/www/index.html
+          cp -a /tmp/game/today-school-game/. .
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "找不到项目压缩包：$ZIP_FILE"
-            exit 1
-          fi
-
-          mkdir -p extracted
-          unzip -o "$ZIP_FILE" -d extracted
-
-          if [ -z "$(find extracted -type f -print -quit)" ]; then
-            echo "压缩包内没有项目文件"
-            exit 1
-          fi
-
-      - name: Copy project files to repository root
+      - name: Commit imported files
         run: |
-          cp -a extracted/. .
-          rm -rf extracted
           rm -f "today-school-chaos-project(1).zip"
-
-      - name: Commit imported project
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Import complete game project" || echo "No changes to commit"
+          git commit -m "Import complete school game project"
           git push
+
+      - name: Start APK build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl --fail-with-body -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/build-apk.yml/dispatches \
+            -d "{\"ref\":\"$GITHUB_REF_NAME\"}"
